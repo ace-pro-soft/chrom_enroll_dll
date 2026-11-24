@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+
+  <!--
+    Route B only: makes the WHOLE application require admin rights.
+
+    Windows shows one UAC prompt when the app starts, naming your program, and
+    enroll::IsElevated() is true from then on - so ApplyElevated() writes
+    directly and never self-elevates.
+
+    Do NOT use this if your GUI does anything besides enrollment: the entire
+    process runs as administrator, which also breaks drag-and-drop from
+    Explorer and makes Qt Creator unable to launch the app for debugging
+    unless Qt Creator itself is elevated.
+
+    Omit this file to get Route A instead (prompt only when enrolling).
+  -->
+
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+
+  <!-- Declare Windows 10/11 support so Windows does not apply compatibility
+       shims, and opt in to per-monitor DPI awareness (Qt wants this). -->
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">permonitorv2</dpiAwareness>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+
+</assembly>
