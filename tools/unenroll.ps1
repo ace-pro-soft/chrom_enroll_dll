@@ -1,31 +1,37 @@
 <#
-    unenroll.ps1 -- remove this machine's cloud-management enrollment.
+    unenroll.ps1 -- remove this machine's LOCAL cloud-management enrollment.
 
-    Enrollment leaves two things in the registry:
+    IMPORTANT -- this is only half of a full unenrollment:
 
-      HKLM\SOFTWARE\Policies\Google\Chrome\CloudManagementEnrollmentToken
-          the enrollment token that was fed in (input)
-      HKLM\SOFTWARE\Google\Chrome\Enrollment\dmtoken
-          the DM token handed back on success -- THIS is what marks the
-          device as enrolled, and it is why re-running enrollment is a no-op.
+      * LOCAL (this script): deletes the tokens and cached policies on THIS
+        machine, so Chrome stops reporting as cloud-managed here.
+      * SERVER (admin only): the browser record stays in the Google Admin
+        console (Devices > Chrome > Managed browsers) until an admin DELETES
+        it there, or the CBCM API removes it, or an auto-delete-inactive
+        policy ages it out. Deleting the local token sends NO "unenroll"
+        signal to Google, so no local action can pull that row automatically.
+        If the record is NOT deleted server-side and the same enrollment
+        token is applied again, the device re-enrolls.
 
-    This script clears both (in the 64- and 32-bit registry views), deletes
-    the cached cloud policies, and reports what it found. It needs admin
-    rights for the HKLM writes and re-launches itself elevated if needed.
+    Matches the paths in Google's own Unenroll-from-CBCM.cmd:
+      HKLM\SOFTWARE\Policies\Google\Chrome\CloudManagementEnrollmentToken  (value)
+      HKLM\SOFTWARE\Google\Chrome\Enrollment                               (whole key -- dmtoken, Device ID)
+      HKLM\SOFTWARE\WOW6432Node\Google\Enrollment                          (whole key, 32-bit view)
+      C:\Program Files (x86)\Google\Policies                               (cached cloud policies)
 
-    Usage (from a normal PowerShell or by right-click > Run with PowerShell):
+    Usage (from a normal PowerShell, or right-click > Run with PowerShell):
         .\unenroll.ps1              clear enrollment (prompts for admin)
         .\unenroll.ps1 -DryRun      show what is there, change nothing
-        .\unenroll.ps1 -KeepToken   leave the input enrollment token in place,
-                                    remove only the dmtoken + policy cache
-
-    Re-enrolling afterwards is just running your app again with the token.
+        .\unenroll.ps1 -StopChrome  also close running Chrome first (needed so
+                                    the cached-policy files aren't locked)
+        .\unenroll.ps1 -KeepToken   remove dmtoken + cache, keep the input token
 #>
 
 [CmdletBinding()]
 param(
     [switch]$DryRun,
-    [switch]$KeepToken
+    [switch]$KeepToken,
+    [switch]$StopChrome
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,11 +43,9 @@ $isAdmin = ([Security.Principal.WindowsPrincipal] `
 
 if (-not $isAdmin -and -not $DryRun) {
     Write-Host "Not elevated -- requesting administrator rights..." -ForegroundColor Yellow
-    $argList = @(
-        '-NoProfile', '-ExecutionPolicy', 'Bypass',
-        '-File', "`"$PSCommandPath`""
-    )
-    if ($KeepToken) { $argList += '-KeepToken' }
+    $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
+    if ($KeepToken)  { $argList += '-KeepToken' }
+    if ($StopChrome) { $argList += '-StopChrome' }
     try {
         Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $argList
     } catch {
@@ -51,40 +55,62 @@ if (-not $isAdmin -and -not $DryRun) {
     exit 0
 }
 
-# ---- targets ------------------------------------------------------------
-# Both registry views: 64-bit Chrome writes the native view, 32-bit Chrome
-# the WOW6432Node view. We clear whichever exists.
+# ---- targets (match Google's Unenroll-from-CBCM.cmd) --------------------
+# The policy-side enrollment token (the input). Policies is a reflected hive,
+# so removing the native value clears the WOW6432Node view too; both listed
+# for clarity and belt-and-braces.
 $policyKeys = @(
     'HKLM:\SOFTWARE\Policies\Google\Chrome',
     'HKLM:\SOFTWARE\WOW6432Node\Policies\Google\Chrome'
 )
+$tokenValue = 'CloudManagementEnrollmentToken'
+
+# The enrollment state -- deleted as WHOLE keys (dmtoken, Device ID, etc.).
+# Note the 32-bit path is ...\Google\Enrollment, not ...\Google\Chrome\...
 $enrollKeys = @(
     'HKLM:\SOFTWARE\Google\Chrome\Enrollment',
-    'HKLM:\SOFTWARE\WOW6432Node\Google\Chrome\Enrollment'
+    'HKLM:\SOFTWARE\WOW6432Node\Google\Enrollment'
 )
-$policyCacheDirs = @(
-    "$env:ProgramData\Google\Chrome\Policy",
-    "$env:ProgramData\Google\CloudManagement"
-)
-
-$tokenValue   = 'CloudManagementEnrollmentToken'
 $dmTokenValue = 'dmtoken'
 
+# Cached cloud policies that Google Update writes.
+$policyCacheDirs = @(
+    'C:\Program Files (x86)\Google\Policies',
+    'C:\Program Files\Google\Policies'
+)
+
 function Get-RegValue($key, $name) {
-    try {
-        return (Get-ItemProperty -Path $key -Name $name -ErrorAction Stop).$name
-    } catch { return $null }
+    try { return (Get-ItemProperty -Path $key -Name $name -ErrorAction Stop).$name }
+    catch { return $null }
 }
 
 function Remove-RegValue($key, $name) {
     if ($null -eq (Get-RegValue $key $name)) { return $false }
-    if ($DryRun) {
-        Write-Host "  would remove $key\$name" -ForegroundColor DarkYellow
-    } else {
-        Remove-ItemProperty -Path $key -Name $name -Force
-        Write-Host "  removed $key\$name" -ForegroundColor Green
-    }
+    if ($DryRun) { Write-Host "  would remove value $key\$name" -ForegroundColor DarkYellow }
+    else { Remove-ItemProperty -Path $key -Name $name -Force
+           Write-Host "  removed value  $key\$name" -ForegroundColor Green }
     return $true
+}
+
+function Remove-RegKey($key) {
+    if (-not (Test-Path $key)) { return $false }
+    if ($DryRun) { Write-Host "  would remove key   $key" -ForegroundColor DarkYellow }
+    else { Remove-Item -Path $key -Recurse -Force
+           Write-Host "  removed key    $key" -ForegroundColor Green }
+    return $true
+}
+
+# ---- optionally stop Chrome (so cache files aren't locked) --------------
+$chrome = Get-Process -Name chrome -ErrorAction SilentlyContinue
+if ($chrome) {
+    if ($StopChrome -and -not $DryRun) {
+        Write-Host "Stopping Chrome ($($chrome.Count) process(es))..." -ForegroundColor Yellow
+        Stop-Process -Name chrome -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 500
+    } else {
+        Write-Host "WARNING: Chrome is running. Cached-policy files may be locked." -ForegroundColor Yellow
+        Write-Host "         Re-run with -StopChrome, or close Chrome first."       -ForegroundColor Yellow
+    }
 }
 
 # ---- report current state ----------------------------------------------
@@ -96,15 +122,7 @@ foreach ($k in $enrollKeys) {
     $dm = Get-RegValue $k $dmTokenValue
     if ($dm) {
         $foundDm = $true
-        # dmtoken may be REG_SZ (string) or REG_BINARY (byte[]); show a
-        # short, non-sensitive marker either way.
-        if ($dm -is [System.Array]) {
-            $masked = "(binary, $($dm.Length) bytes)"
-        } elseif ("$dm".Length -gt 12) {
-            $s = "$dm"; $masked = $s.Substring(0,6) + '...' + $s.Substring($s.Length-4)
-        } else {
-            $masked = '(set)'
-        }
+        $masked = if ($dm -is [System.Array]) { "(binary, $($dm.Length) bytes)" } else { '(set)' }
         Write-Host "  dmtoken          : $masked   [$k]"
     }
 }
@@ -113,48 +131,41 @@ if (-not $foundDm) { Write-Host "  dmtoken          : (none) -- device is NOT en
 $foundTok = $false
 foreach ($k in $policyKeys) {
     $t = Get-RegValue $k $tokenValue
-    if ($t) {
-        $foundTok = $true
-        Write-Host "  enrollment token : $t   [$k]"
-    }
+    if ($t) { $foundTok = $true; Write-Host "  enrollment token : $t   [$k]" }
 }
 if (-not $foundTok) { Write-Host "  enrollment token : (none)" }
 
+foreach ($d in $policyCacheDirs) {
+    if (Test-Path $d) { Write-Host "  policy cache     : present   [$d]" }
+}
+
 # ---- act ----------------------------------------------------------------
 Write-Host ""
-if ($DryRun) {
-    Write-Host "=== Dry run -- the following WOULD be removed ===" -ForegroundColor Cyan
-} else {
-    Write-Host "=== Removing ===" -ForegroundColor Cyan
-}
+Write-Host $(if ($DryRun) { "=== Dry run -- the following WOULD be removed ===" }
+             else         { "=== Removing ===" }) -ForegroundColor Cyan
 
 $changed = $false
 
-# 1. the DM token -- the thing that makes the device "enrolled"
-foreach ($k in $enrollKeys) {
-    if (Remove-RegValue $k $dmTokenValue)      { $changed = $true }
-    # also drop a stored Device ID if present (companion to dmtoken)
-    if (Remove-RegValue $k 'enrollment_token') { $changed = $true }
-}
-
-# 2. the input enrollment token (unless -KeepToken)
+# 1. input enrollment token (unless -KeepToken)
 if (-not $KeepToken) {
-    foreach ($k in $policyKeys) {
-        if (Remove-RegValue $k $tokenValue) { $changed = $true }
-    }
+    foreach ($k in $policyKeys) { if (Remove-RegValue $k $tokenValue) { $changed = $true } }
 } else {
     Write-Host "  (keeping enrollment token -- -KeepToken)" -ForegroundColor DarkGray
 }
 
-# 3. cached cloud policies so Chrome does not re-apply them
+# 2. enrollment state keys (dmtoken, Device ID, ...) -- whole keys
+foreach ($k in $enrollKeys) { if (Remove-RegKey $k) { $changed = $true } }
+
+# 3. cached cloud policies
 foreach ($d in $policyCacheDirs) {
     if (Test-Path $d) {
         $changed = $true
-        if ($DryRun) {
-            Write-Host "  would delete cache $d" -ForegroundColor DarkYellow
-        } else {
-            Remove-Item -Path $d -Recurse -Force
-            Write-Host "  deleted cache     $d" -ForegroundColor Green
+        if ($DryRun) { Write-Host "  would delete cache $d" -ForegroundColor DarkYellow }
+        else {
+            try { Remove-Item -Path $d -Recurse -Force
+                  Write-Host "  deleted cache  $d" -ForegroundColor Green }
+            catch { Write-Host "  COULD NOT delete $d -- $($_.Exception.Message)" -ForegroundColor Red
+                    Write-Host "  (close Chrome / Google Update and retry, or use -StopChrome)" -ForegroundColor Red }
         }
     }
 }
@@ -162,22 +173,22 @@ foreach ($d in $policyCacheDirs) {
 # ---- done ---------------------------------------------------------------
 Write-Host ""
 if (-not $changed) {
-    Write-Host "Nothing to remove -- this machine was not enrolled." -ForegroundColor Green
+    Write-Host "Nothing to remove -- this machine was not locally enrolled." -ForegroundColor Green
 } elseif ($DryRun) {
     Write-Host "Dry run complete -- re-run without -DryRun to apply." -ForegroundColor Cyan
 } else {
-    Write-Host "Unenrolled. Fully close Chrome (check Task Manager for leftover" -ForegroundColor Green
-    Write-Host "chrome.exe), then reopen it -- chrome://policy and"            -ForegroundColor Green
-    Write-Host "chrome://management should no longer show cloud management."   -ForegroundColor Green
+    Write-Host "Local cleanup done. Fully close Chrome (check Task Manager for" -ForegroundColor Green
+    Write-Host "leftover chrome.exe), reopen, and verify chrome://management"   -ForegroundColor Green
+    Write-Host "and chrome://policy show no cloud management."                  -ForegroundColor Green
     Write-Host ""
-    Write-Host "Note: this un-manages the device LOCALLY. The browser record"  -ForegroundColor DarkGray
-    Write-Host "still exists in the Admin console until deleted there; if the" -ForegroundColor DarkGray
-    Write-Host "same enrollment token is applied again it will re-enroll."     -ForegroundColor DarkGray
+    Write-Host "SERVER SIDE (not done by this script): the browser still shows" -ForegroundColor Yellow
+    Write-Host "in the Google Admin console until an admin deletes it there"    -ForegroundColor Yellow
+    Write-Host "(Devices > Chrome > Managed browsers). No local action removes" -ForegroundColor Yellow
+    Write-Host "that row. If it is not deleted and the same token is applied"   -ForegroundColor Yellow
+    Write-Host "again, the device re-enrolls."                                  -ForegroundColor Yellow
 }
 
 if (-not $DryRun -and $isAdmin) {
-    # Only pause when we were launched into our own elevated window, so the
-    # user can read the output before it closes.
     Write-Host ""
     Write-Host "Press Enter to close..."
     [void][System.Console]::ReadLine()
