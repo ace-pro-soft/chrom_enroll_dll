@@ -1,0 +1,32 @@
+name: release
+
+# Push a version tag to build all three libraries and publish them as a
+# GitHub Release:
+#     git tag v1.0.0 && git push origin v1.0.0
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write        # required to create the release
+
+jobs:
+  # Reuse the build matrix in build.yml; its uploaded artifacts are available
+  # to the release job because a reusable workflow shares this run.
+  build:
+    uses: ./.github/workflows/build.yml
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built libraries
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts        # -> artifacts/che-<os>/<files>
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/**/*
+          generate_release_notes: true
