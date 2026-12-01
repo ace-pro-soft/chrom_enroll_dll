@@ -1,0 +1,49 @@
+name: build
+
+# Builds the shared library on all three OSes and uploads each native binary
+# as a downloadable artifact. Manual runs: Actions tab > build > Run workflow.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            cmake_args: -A x64
+            artifacts: |
+              build/Release/che.dll
+              build/Release/che.lib
+          - os: ubuntu-latest
+            cmake_args: -DCMAKE_BUILD_TYPE=Release
+            artifacts: build/libche.so
+          - os: macos-latest
+            cmake_args: -DCMAKE_BUILD_TYPE=Release
+            artifacts: build/libche.dylib
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -B build ${{ matrix.cmake_args }}
+
+      - name: Build
+        run: cmake --build build --config Release
+
+      - name: List build output
+        shell: bash
+        run: find build -maxdepth 2 -type f \( -name 'che.*' -o -name 'libche.*' \) -print
+
+      - name: Upload library
+        uses: actions/upload-artifact@v4
+        with:
+          name: che-${{ matrix.os }}
+          path: ${{ matrix.artifacts }}
+          if-no-files-found: error
